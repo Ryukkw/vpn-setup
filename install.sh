@@ -70,22 +70,43 @@ certificates() {
   local contact=(--register-unsafely-without-email)
   if [[ -n $email ]]; then contact=(-m "$email"); fi
   shift
-  install -d -m 755 "$webroot"
+  # Nginx runs its workers as www-data and must traverse every challenge directory.
+  install -d -m 755 /var/lib/vpn-setup "$webroot" "$webroot/.well-known" "$webroot/.well-known/acme-challenge"
   for name in "$@"; do
     cat >"/etc/nginx/conf.d/vpn-setup-http-$name.conf" <<EOF
 server {
     listen 80;
     server_name $name;
-    location /.well-known/acme-challenge/ { root $webroot; allow all; }
+    location ^~ /.well-known/acme-challenge/ {
+        root $webroot;
+        default_type text/plain;
+        allow all;
+        try_files \$uri =404;
+    }
     location / { return 308 https://\$host\$request_uri; }
 }
 EOF
   done
   nginx -t
   systemctl reload nginx
+  local probe file content
+  probe="vpn-setup-$(openssl rand -hex 12)"
+  file="$webroot/.well-known/acme-challenge/$probe"
+  printf '%s' "$probe" >"$file"
+  chmod 644 "$file"
   for name in "$@"; do
-    certbot certonly --webroot -w "$webroot" -d "$name" --cert-name "$name" \
-      --non-interactive --agree-tos "${contact[@]}" --keep-until-expiring
+    content=$(curl -fsS --noproxy '*' --max-time 10 --resolve "$name:80:127.0.0.1" \
+      "http://$name/.well-known/acme-challenge/$probe" || true)
+    if [[ $content != "$probe" ]]; then
+      rm -f -- "$file"
+      tail -n 10 /var/log/nginx/error.log >&2 || true
+      die "Nginx could not serve the ACME challenge for $name on port 80. Check the errors above."
+    fi
+  done
+  rm -f -- "$file"
+  for name in "$@"; do
+    (umask 022; certbot certonly --webroot -w "$webroot" -d "$name" --cert-name "$name" \
+      --non-interactive --agree-tos "${contact[@]}" --keep-until-expiring)
   done
   systemctl enable --now certbot.timer
   install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
