@@ -28,7 +28,10 @@ if [[ $1 == templates && $# == 1 ]]; then
 fi
 (( EUID == 0 )) || die 'Run with sudo.'
 . /etc/os-release
-[[ $ID == ubuntu && $VERSION_ID == 24.04 ]] || die 'Ubuntu 24.04 is required.'
+case "$ID:$VERSION_ID" in
+  ubuntu:24.04|ubuntu:26.04) ;;
+  *) die "Unsupported system: ${PRETTY_NAME:-$ID}. Use Ubuntu 24.04 or 26.04 LTS." ;;
+esac
 exec 9>/run/lock/vpn-setup.lock
 flock -n 9 || die 'Another installation is running.'
 
@@ -44,7 +47,12 @@ install_packages() {
   apt-get update
   apt-get install -y --no-install-recommends ca-certificates curl nginx certbot openssl ufw
   if ! docker compose version >/dev/null 2>&1; then
-    apt-get install -y --no-install-recommends docker.io docker-compose-v2
+    local compose_package=docker-compose-v2
+    if ! apt-cache show "$compose_package" >/dev/null 2>&1; then
+      compose_package=docker-compose
+    fi
+    apt-get install -y --no-install-recommends docker.io "$compose_package"
+    docker compose version || die 'Docker Compose plugin is unavailable.'
   fi
   systemctl enable --now docker nginx
   install -d -m 755 "$webroot"

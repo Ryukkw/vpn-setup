@@ -108,7 +108,7 @@ def main():
     interactive = sys.argv[1:] in ([], ["--local-primary"])
     args = parser.parse_args()
     if interactive:
-        print("Remnawave: установка на Ubuntu 24.04")
+        print("Remnawave: установка на Ubuntu 24.04 / 26.04 LTS")
         if args.local_primary:
             address = detect_primary_ipv4()
             if address:
