@@ -160,7 +160,7 @@ server {
     ssl_reject_handshake on;
 }
 EOF
-  access=""
+  access='location ~* ^/api/auth/register(/|$) { return 403; }'
   if [[ $admin != any ]]; then access="allow $admin; deny all;"; fi
   proxy "$panel" 3000 "$access"
   printf 'Panel: https://%s\nRemnawave panel is running.\n' "$panel"
