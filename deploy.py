@@ -5,7 +5,6 @@ import datetime as dt
 import getpass
 import ipaddress
 import json
-import os
 import re
 import secrets
 import socket
@@ -103,25 +102,6 @@ def main():
             args.domains = [input(f"{label}: ").strip() for label in labels]
             args.duckdns = mode == "3"
         args.email = input("Email для Let's Encrypt: ").strip()
-        from_ssh = os.environ.get("SSH_CONNECTION", "").split()
-        detected_ip = ""
-        if args.local_primary and from_ssh:
-            try:
-                peer = ipaddress.IPv4Address(from_ssh[0])
-                if peer.is_global:
-                    detected_ip = str(peer)
-            except ValueError:
-                pass
-        while True:
-            suffix = f" [Enter — {detected_ip} из SSH]" if detected_ip else ""
-            value = input(f"Внешний IPv4 для доступа в админку{suffix}: ").strip() or detected_ip
-            try:
-                args.admin_ip = ipaddress.IPv4Address(value)
-                if args.admin_ip.is_global:
-                    break
-            except ValueError:
-                pass
-            print("Введи публичный IPv4 компьютера, с которого откроешь панель.")
         args.vless_only = input("Добавить Hysteria2? [Д/н]: ").strip().lower() in {"н", "n"}
         if args.local_primary and not args.reserve:
             args.keep_ssh = True
@@ -137,20 +117,8 @@ def main():
                 print("Укажи свободный порт от 1 до 65535. Порты 80, 443, 2222 и 8443 заняты установщиком.")
             args.keep_ssh = new_port == "0"
             args.ssh_port = new_port or args.current_ssh_port
-    if not all((args.primary, args.email, args.admin_ip)):
-        parser.error("Укажи основной VPS, email и административный IPv4 или запусти без параметров.")
-    try:
-        args.current_ssh_port, args.ssh_port = int(args.current_ssh_port), int(args.ssh_port)
-    except ValueError:
-        parser.error("Порт SSH должен быть числом.")
-    if not 1 <= args.current_ssh_port <= 65535 or (not args.keep_ssh and not 1 <= args.ssh_port <= 65535):
-        parser.error("Порт SSH должен быть в диапазоне 1–65535.")
-    if not all((args.primary, args.email, args.admin_ip)):
-        parser.error("Укажи основной VPS, email и административный IPv4 или запусти без параметров.")
-    try:
-        args.admin_ip = ipaddress.IPv4Address(args.admin_ip)
-    except ValueError:
-        parser.error("Некорректный IPv4 для доступа в админку.")
+    if not all((args.primary, args.email)):
+        parser.error("Укажи основной VPS и email или запусти без параметров.")
     hosts = [args.primary] + ([args.reserve] if args.reserve else [])
     for host in hosts:
         if not re.fullmatch(r"[a-z_][a-z0-9_-]*@[0-9.]+", host):
@@ -212,7 +180,7 @@ def main():
 
     install = ["sudo", "-n", "bash", "install.sh"]
     connect(args.primary, [*install, "panel", panel_domain, sub_domain, dns_a,
-                          args.email, str(args.admin_ip)])
+                          args.email, str(args.admin_ip) if args.admin_ip else "any"])
     if args.reserve:
         connect(args.reserve, [*install, "prepare", dns_b, args.email])
     connect(args.primary, ["bash", "install.sh", "templates"])

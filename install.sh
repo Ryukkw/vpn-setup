@@ -7,7 +7,7 @@ domain() { [[ $1 =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9]+$ ]]; }
 ipv4() { python3 -c 'from ipaddress import IPv4Address; import sys; IPv4Address(sys.argv[1])' "$1" 2>/dev/null; }
 usage() {
   cat <<'EOF'
-sudo bash install.sh panel PANEL_DNS SUB_DNS NODE_DNS EMAIL ADMIN_IPV4
+sudo bash install.sh panel PANEL_DNS SUB_DNS NODE_DNS EMAIL ADMIN_IPV4_OR_ANY
 sudo bash install.sh subscription
 sudo bash install.sh prepare NODE_DNS EMAIL
 sudo bash install.sh node NODE_DNS PANEL_IPV4
@@ -125,7 +125,7 @@ panel)
   panel=$2 sub=$3 node=$4 email=$5 admin=$6
   [[ $panel != "$sub" && $panel != "$node" && $sub != "$node" ]] || die 'Use distinct DNS names.'
   check_names "$panel" "$sub" "$node"
-  ipv4 "$admin" || die 'ADMIN_IPV4 must be a public IPv4 address.'
+  [[ $admin == any ]] || ipv4 "$admin" || die 'ADMIN_IPV4 must be a public IPv4 address.'
   [[ ! -e $panel_dir/.env || -e $panel_dir/.vpn-setup ]] || die 'Existing unmanaged Remnawave panel detected.'
   install_packages
   ufw allow 80/tcp
@@ -160,7 +160,9 @@ server {
     ssl_reject_handshake on;
 }
 EOF
-  proxy "$panel" 3000 "allow $admin; deny all;"
+  access=""
+  if [[ $admin != any ]]; then access="allow $admin; deny all;"; fi
+  proxy "$panel" 3000 "$access"
   printf 'Panel: https://%s\nRemnawave panel is running.\n' "$panel"
   ;;
 subscription)
