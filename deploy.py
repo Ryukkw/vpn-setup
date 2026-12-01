@@ -38,7 +38,7 @@ class Panel:
         self.token = ""
 
     def call(self, endpoint, data=None, method=None, missing=False):
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": "application/json", "X-Remnawave-Client-Type": "browser"}
         if self.local:
             headers.update({"Host": self.domain, "X-Forwarded-Proto": "https",
                             "X-Forwarded-Host": self.domain, "X-Forwarded-For": "127.0.0.1"})
@@ -55,7 +55,7 @@ class Panel:
         except HTTPError as error:
             if missing and error.code == 404:
                 return None
-            raise SystemExit(f"Remnawave: {request.method} {endpoint} returned HTTP {error.code}.") from None
+            raise SystemExit(f"Remnawave: {request.get_method()} {endpoint} returned HTTP {error.code}.") from None
         except (URLError, OSError):
             raise SystemExit(f"Cannot connect to Remnawave at {self.base}.") from None
 
