@@ -30,12 +30,17 @@ def remote(target, command, secret=None, capture=False, check=True, port=22):
 
 
 class Panel:
-    def __init__(self, domain):
-        self.base = f"https://{domain}/api"
+    def __init__(self, domain, local=False):
+        self.domain = domain
+        self.local = local
+        self.base = "http://127.0.0.1:3000/api" if local else f"https://{domain}/api"
         self.token = ""
 
     def call(self, endpoint, data=None, method=None, missing=False):
         headers = {"Accept": "application/json"}
+        if self.local:
+            headers.update({"Host": self.domain, "X-Forwarded-Proto": "https",
+                            "X-Forwarded-Host": self.domain, "X-Forwarded-For": "127.0.0.1"})
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         if data is not None:
@@ -67,7 +72,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--primary", help="SSH user and IPv4, e.g. ubuntu@198.51.100.10")
     parser.add_argument("--reserve", help="SSH user and IPv4")
-    parser.add_argument("--domains", nargs=4, metavar="DNS",
+    parser.add_argument("--domains", nargs="+", metavar="DNS",
                         help="panel, subscription, primary node, reserve node")
     parser.add_argument("--email", help="ACME email")
     parser.add_argument("--admin-ip", type=ipaddress.IPv4Address)
@@ -78,22 +83,28 @@ def main():
     parser.add_argument("--ssh-port", type=int, default=22, help="SSH port after hardening")
     parser.add_argument("--current-ssh-port", type=int, default=22, help="SSH port used on both VPS before setup")
     parser.add_argument("--keep-ssh", action="store_true", help="Leave SSH configuration alone")
-    interactive = len(sys.argv) == 1
+    parser.add_argument("--local-primary", action="store_true", help="Run directly on the primary Ubuntu VPS")
+    interactive = sys.argv[1:] in ([], ["--local-primary"])
     args = parser.parse_args()
     if interactive:
-        print("Remnawave: установка на два готовых VPS с Ubuntu 24.04")
-        args.primary = input("Основной VPS (ubuntu@IPv4): ").strip()
-        args.reserve = input("Резервный VPS (ubuntu@IPv4): ").strip()
+        print("Remnawave: установка на Ubuntu 24.04")
+        primary = input("Публичный IPv4 этого VPS: " if args.local_primary else
+                        "Основной VPS (ubuntu@IPv4): ").strip()
+        args.primary = f"local@{primary}" if args.local_primary else primary
+        args.reserve = input("Резервный VPS (ubuntu@IPv4, Enter — пропустить): ").strip()
         mode = input("DNS: 1 — бесплатные автоматические sslip.io, 2 — свои имена, 3 — Duck DNS [1]: ").strip() or "1"
         if mode not in {"1", "2", "3"}:
             parser.error("Выбери 1, 2 или 3.")
         if mode != "1":
-            args.domains = [input(f"{label}: ").strip() for label in (
-                "Домен панели", "Домен подписки", "Домен основной ноды", "Домен резервной ноды"
-            )]
+            labels = ["Домен панели", "Домен подписки", "Домен основной ноды"]
+            if args.reserve:
+                labels.append("Домен резервной ноды")
+            args.domains = [input(f"{label}: ").strip() for label in labels]
             args.duckdns = mode == "3"
         args.email = input("Email для Let's Encrypt: ").strip()
-        args.admin_ip = input("Твой публичный IPv4 для доступа в админку: ").strip()
+        args.admin_ip = input("Публичный IPv4 твоего компьютера для доступа в админку: ").strip()
+        if args.local_primary:
+            args.provider_firewall = False
         args.vless_only = input("Добавить Hysteria2? [Д/н]: ").strip().lower() in {"н", "n"}
         args.current_ssh_port = input("Текущий порт SSH на обоих VPS [22]: ").strip() or "22"
         new_port = input("Новый порт SSH [Enter — сохранить порт, 0 — пропустить настройку SSH]: ").strip()
@@ -105,39 +116,42 @@ def main():
         parser.error("Порт SSH должен быть числом.")
     if not 1 <= args.current_ssh_port <= 65535 or (not args.keep_ssh and not 1 <= args.ssh_port <= 65535):
         parser.error("Порт SSH должен быть в диапазоне 1–65535.")
-    if not all((args.primary, args.reserve, args.email, args.admin_ip)):
-        parser.error("Укажи оба VPS, email и административный IPv4 или запусти без параметров.")
+    if not all((args.primary, args.email, args.admin_ip)):
+        parser.error("Укажи основной VPS, email и административный IPv4 или запусти без параметров.")
     try:
         args.admin_ip = ipaddress.IPv4Address(args.admin_ip)
     except ValueError:
         parser.error("Некорректный IPv4 для доступа в админку.")
-    hosts = (args.primary, args.reserve)
+    hosts = [args.primary] + ([args.reserve] if args.reserve else [])
     for host in hosts:
         if not re.fullmatch(r"[a-z_][a-z0-9_-]*@[0-9.]+", host):
             parser.error("Use user@IPv4 for both SSH targets.")
     try:
-        ip_a, ip_b = (str(ipaddress.IPv4Address(host.split("@")[1])) for host in hosts)
+        ips = [str(ipaddress.IPv4Address(host.split("@")[1])) for host in hosts]
+        ip_a, ip_b = ips[0], ips[-1]
     except ValueError:
         parser.error("Both SSH targets must use IPv4.")
-    if ip_a == ip_b:
+    if args.reserve and ip_a == ip_b:
         parser.error("The primary and reserve must have distinct IPv4 addresses.")
     if args.duckdns and not args.domains:
         parser.error("--duckdns requires --domains.")
     if not args.domains:
         a, b = (ip.replace(".", "-") for ip in (ip_a, ip_b))
-        args.domains = [f"panel.{a}.sslip.io", f"sub.{a}.sslip.io",
-                        f"node.{a}.sslip.io", f"node.{b}.sslip.io"]
+        args.domains = [f"panel.{a}.sslip.io", f"sub.{a}.sslip.io", f"node.{a}.sslip.io"]
+        if args.reserve:
+            args.domains.append(f"node.{b}.sslip.io")
     domains = [domain.lower() for domain in args.domains]
-    if len(set(domains)) != 4 or any(
+    if len(domains) != len(hosts) + 2 or len(set(domains)) != len(domains) or any(
         not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9]+", domain)
         for domain in domains
     ):
-        parser.error("Provide four distinct DNS names.")
-    panel_domain, sub_domain, dns_a, dns_b = domains
+        parser.error("Provide three distinct DNS names for one VPS, or four for two VPS.")
+    panel_domain, sub_domain, dns_a, *reserve_domains = domains
+    dns_b = reserve_domains[0] if reserve_domains else None
     if args.duckdns:
         if any(not domain.endswith(".duckdns.org") for domain in domains):
             parser.error("--duckdns requires four duckdns.org names.")
-        subprocess.run([sys.executable, str(ROOT / "duckdns.py"), ip_a, ip_b, *domains], check=True)
+        subprocess.run([sys.executable, str(ROOT / "duckdns.py"), *ips, "--names", *domains], check=True)
 
     for domain, expected_ip in zip(domains, (ip_a, ip_a, ip_a, ip_b)):
         for _ in range(24):
@@ -150,11 +164,19 @@ def main():
             time.sleep(5)
         else:
             raise SystemExit(f"DNS: {domain} must resolve to {expected_ip}.")
-    def connect(target, command, **options):
-        return remote(target, command, port=args.current_ssh_port, **options)
+    if args.local_primary and not sys.platform.startswith("linux"):
+        parser.error("--local-primary must be run on the primary Ubuntu VPS.")
+
+    def connect(target, command, *, secret=None, capture=False, check=True):
+        if args.local_primary and target == args.primary:
+            return subprocess.run(command, cwd=ROOT, text=True, check=check, capture_output=capture,
+                                  input=secret + "\n" if secret is not None else None)
+        return remote(target, command, port=args.current_ssh_port, secret=secret, capture=capture, check=check)
 
     for host in hosts:
         connect(host, ["sudo", "-n", "true"])
+        if args.local_primary and host == args.primary:
+            continue
         subprocess.run(["scp", "-o", "BatchMode=yes", "-P", str(args.current_ssh_port),
                         "-o", f"HostKeyAlias={host.split('@')[1]}", str(ROOT / "install.sh"),
                         str(ROOT / "make-profile.py"), host + ":"], check=True)
@@ -162,10 +184,11 @@ def main():
     install = ["sudo", "-n", "bash", "install.sh"]
     connect(args.primary, [*install, "panel", panel_domain, sub_domain, dns_a,
                           args.email, str(args.admin_ip)])
-    connect(args.reserve, [*install, "prepare", dns_b, args.email])
+    if args.reserve:
+        connect(args.reserve, [*install, "prepare", dns_b, args.email])
     connect(args.primary, ["bash", "install.sh", "templates"])
 
-    panel = Panel(panel_domain)
+    panel = Panel(panel_domain, local=args.local_primary)
     auth = panel.call("/auth/status")
     if auth["isRegisterAllowed"]:
         password = "Aa1-" + secrets.token_urlsafe(27)
@@ -205,7 +228,10 @@ def main():
                    {"uuid": result["uuid"], "templateJson": json.loads(raw)}, method="PATCH")
 
     nodes = []
-    for label, domain, address in (("primary", dns_a, gateway), ("reserve", dns_b, dns_b)):
+    definitions = [("primary", dns_a, gateway)]
+    if dns_b:
+        definitions.append(("reserve", dns_b, dns_b))
+    for label, domain, address in definitions:
         command = ["python3", "make-profile.py", domain]
         if args.vless_only:
             command.append("--vless-only")
@@ -230,7 +256,7 @@ def main():
                 "sni": domain, "tags": [tag], "isHidden": label == "reserve", "nodes": [node["uuid"]],
             }
             if label == "primary":
-                host_config["xrayJsonTemplateUuid"] = templates["with-reserve"]
+                host_config["xrayJsonTemplateUuid"] = templates["with-reserve" if dns_b else "without-reserve"]
             panel.ensure("/hosts", host_config, field="remark")
 
     squad = panel.ensure("/internal-squads", {"name": "VPN setup", "inbounds": [
@@ -249,9 +275,12 @@ def main():
             break
         time.sleep(5)
     else:
-        raise SystemExit("Both nodes were provisioned, but at least one is still disconnected. Check node logs and retry.")
+        raise SystemExit("At least one provisioned node is still disconnected. Check node logs and retry.")
     if not args.keep_ssh:
         for host in hosts:
+            if args.local_primary and host == args.primary:
+                print("SSH основного VPS сохранён: проверка нового входа требует запуска с другого компьютера.")
+                continue
             connect(host, [*install, "ssh-keys", str(args.current_ssh_port), str(args.ssh_port)])
             try:
                 remote(host, [*install, "ssh-confirm"], port=args.ssh_port)

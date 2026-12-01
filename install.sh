@@ -96,6 +96,7 @@ proxy() {
   cat >"/etc/nginx/conf.d/vpn-setup-https-$name.conf" <<EOF
 server {
     listen 443 ssl;
+    server_tokens off;
     server_name $name;
     ssl_certificate /etc/letsencrypt/live/$name/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/$name/privkey.pem;
@@ -153,6 +154,12 @@ panel)
   grep -Fxq "PANEL_DOMAIN=$panel" "$panel_dir/.env" || die 'Existing panel has a different domain.'
   grep -Fxq "SUB_PUBLIC_DOMAIN=$sub" "$panel_dir/.env" || die 'Existing panel has a different subscription domain.'
   compose "$panel_dir" up -d --wait --wait-timeout 240
+  cat >/etc/nginx/conf.d/vpn-setup-default-tls.conf <<'EOF'
+server {
+    listen 443 ssl default_server;
+    ssl_reject_handshake on;
+}
+EOF
   proxy "$panel" 3000 "allow $admin; deny all;"
   printf 'Panel: https://%s\nRemnawave panel is running.\n' "$panel"
   ;;

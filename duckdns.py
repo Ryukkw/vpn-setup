@@ -12,20 +12,23 @@ from urllib.request import urlopen
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("ip_a", type=ipaddress.IPv4Address)
-    parser.add_argument("ip_b", type=ipaddress.IPv4Address)
-    parser.add_argument("names", nargs=4, metavar="NAME")
+    parser.add_argument("ip_b", nargs="?", type=ipaddress.IPv4Address)
+    parser.add_argument("--names", required=True, nargs="+", metavar="NAME")
     args = parser.parse_args()
     names = [name.lower().removesuffix(".duckdns.org") for name in args.names]
-    if len(set(names)) != 4 or any(
+    if len(names) != (4 if args.ip_b else 3) or len(set(names)) != len(names) or any(
         not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", name) for name in names
     ):
-        parser.error("Provide four distinct Duck DNS names in panel, subscription, node A, node B order.")
-    if args.ip_a == args.ip_b or any(not ip.is_global for ip in (args.ip_a, args.ip_b)):
+        parser.error("Provide distinct Duck DNS names in panel, subscription, primary, optional reserve order.")
+    if args.ip_a == args.ip_b or any(not ip.is_global for ip in (args.ip_a, args.ip_b) if ip):
         parser.error("Provide two distinct public IPv4 addresses.")
     token = getpass.getpass("Duck DNS token: ").strip()
     if not token:
         parser.error("A Duck DNS token is required.")
-    for group, address in ((names[:3], args.ip_a), (names[3:], args.ip_b)):
+    records = [(names[:3], args.ip_a)]
+    if args.ip_b:
+        records.append((names[3:], args.ip_b))
+    for group, address in records:
         query = urlencode({"domains": ",".join(group), "token": token, "ip": str(address)})
         try:
             with urlopen(f"https://www.duckdns.org/update?{query}", timeout=20) as response:
