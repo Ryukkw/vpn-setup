@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Configure two existing Ubuntu VPS and provision a Remnawave subscription."""
+import argparse
+import datetime as dt
+import getpass
+import ipaddress
+import json
+import re
+import secrets
+import socket
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parent
+
+
+def remote(target, command, secret=None, capture=False, check=True, port=22):
+    return subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p", str(port),
+         "-o", f"HostKeyAlias={target.split('@')[1]}", target, shlex.join(command)],
+        input=secret + "\n" if secret is not None else None,
+        capture_output=capture, text=True, check=check,
+    )
+
+
+class Panel:
+    def __init__(self, domain):
+        self.base = f"https://{domain}/api"
+        self.token = ""
+
+    def call(self, endpoint, data=None, method=None, missing=False):
+        headers = {"Accept": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        request = Request(self.base + endpoint, headers=headers,
+                          data=json.dumps(data).encode() if data is not None else None,
+                          method=method)
+        try:
+            with urlopen(request, timeout=30) as reply:
+                return json.load(reply)["response"]
+        except HTTPError as error:
+            if missing and error.code == 404:
+                return None
+            raise SystemExit(f"Remnawave: {request.method} {endpoint} returned HTTP {error.code}.") from None
+        except (URLError, OSError):
+            raise SystemExit(f"Cannot connect to Remnawave at {self.base}.") from None
+
+    def ensure(self, endpoint, data, field="name", collection=None):
+        items = self.call(endpoint)
+        if collection:
+            items = items[collection]
+        for item in items:
+            if item.get(field) == data[field]:
+                return item
+        return self.call(endpoint, data)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--primary", help="SSH user and IPv4, e.g. ubuntu@198.51.100.10")
+    parser.add_argument("--reserve", help="SSH user and IPv4")
+    parser.add_argument("--domains", nargs=4, metavar="DNS",
+                        help="panel, subscription, primary node, reserve node")
+    parser.add_argument("--email", help="ACME email")
+    parser.add_argument("--admin-ip", type=ipaddress.IPv4Address)
+    parser.add_argument("--vless-only", action="store_true")
+    parser.add_argument("--duckdns", action="store_true", help="Update the four existing Duck DNS names")
+    parser.add_argument("--provider-firewall", action="store_true",
+                        help="Confirm provider rules protect node API on TCP 2222")
+    parser.add_argument("--ssh-port", type=int, default=22, help="SSH port after hardening")
+    parser.add_argument("--current-ssh-port", type=int, default=22, help="SSH port used on both VPS before setup")
+    parser.add_argument("--keep-ssh", action="store_true", help="Leave SSH configuration alone")
+    interactive = len(sys.argv) == 1
+    args = parser.parse_args()
+    if interactive:
+        print("Remnawave: установка на два готовых VPS с Ubuntu 24.04")
+        args.primary = input("Основной VPS (ubuntu@IPv4): ").strip()
+        args.reserve = input("Резервный VPS (ubuntu@IPv4): ").strip()
+        mode = input("DNS: 1 — бесплатные автоматические sslip.io, 2 — свои имена, 3 — Duck DNS [1]: ").strip() or "1"
+        if mode not in {"1", "2", "3"}:
+            parser.error("Выбери 1, 2 или 3.")
+        if mode != "1":
+            args.domains = [input(f"{label}: ").strip() for label in (
+                "Домен панели", "Домен подписки", "Домен основной ноды", "Домен резервной ноды"
+            )]
+            args.duckdns = mode == "3"
+        args.email = input("Email для Let's Encrypt: ").strip()
+        args.admin_ip = input("Твой публичный IPv4 для доступа в админку: ").strip()
+        args.vless_only = input("Добавить Hysteria2? [Д/н]: ").strip().lower() in {"н", "n"}
+        args.current_ssh_port = input("Текущий порт SSH на обоих VPS [22]: ").strip() or "22"
+        new_port = input("Новый порт SSH [Enter — сохранить порт, 0 — пропустить настройку SSH]: ").strip()
+        args.keep_ssh = new_port == "0"
+        args.ssh_port = new_port or args.current_ssh_port
+    try:
+        args.current_ssh_port, args.ssh_port = int(args.current_ssh_port), int(args.ssh_port)
+    except ValueError:
+        parser.error("Порт SSH должен быть числом.")
+    if not 1 <= args.current_ssh_port <= 65535 or (not args.keep_ssh and not 1 <= args.ssh_port <= 65535):
+        parser.error("Порт SSH должен быть в диапазоне 1–65535.")
+    if not all((args.primary, args.reserve, args.email, args.admin_ip)):
+        parser.error("Укажи оба VPS, email и административный IPv4 или запусти без параметров.")
+    try:
+        args.admin_ip = ipaddress.IPv4Address(args.admin_ip)
+    except ValueError:
+        parser.error("Некорректный IPv4 для доступа в админку.")
+    hosts = (args.primary, args.reserve)
+    for host in hosts:
+        if not re.fullmatch(r"[a-z_][a-z0-9_-]*@[0-9.]+", host):
+            parser.error("Use user@IPv4 for both SSH targets.")
+    try:
+        ip_a, ip_b = (str(ipaddress.IPv4Address(host.split("@")[1])) for host in hosts)
+    except ValueError:
+        parser.error("Both SSH targets must use IPv4.")
+    if ip_a == ip_b:
+        parser.error("The primary and reserve must have distinct IPv4 addresses.")
+    if args.duckdns and not args.domains:
+        parser.error("--duckdns requires --domains.")
+    if not args.domains:
+        a, b = (ip.replace(".", "-") for ip in (ip_a, ip_b))
+        args.domains = [f"panel.{a}.sslip.io", f"sub.{a}.sslip.io",
+                        f"node.{a}.sslip.io", f"node.{b}.sslip.io"]
+    domains = [domain.lower() for domain in args.domains]
+    if len(set(domains)) != 4 or any(
+        not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9]+", domain)
+        for domain in domains
+    ):
+        parser.error("Provide four distinct DNS names.")
+    panel_domain, sub_domain, dns_a, dns_b = domains
+    if args.duckdns:
+        if any(not domain.endswith(".duckdns.org") for domain in domains):
+            parser.error("--duckdns requires four duckdns.org names.")
+        subprocess.run([sys.executable, str(ROOT / "duckdns.py"), ip_a, ip_b, *domains], check=True)
+
+    for domain, expected_ip in zip(domains, (ip_a, ip_a, ip_a, ip_b)):
+        for _ in range(24):
+            try:
+                addresses = {entry[4][0] for entry in socket.getaddrinfo(domain, 443, socket.AF_INET)}
+                if addresses == {expected_ip}:
+                    break
+            except socket.gaierror:
+                pass
+            time.sleep(5)
+        else:
+            raise SystemExit(f"DNS: {domain} must resolve to {expected_ip}.")
+    def connect(target, command, **options):
+        return remote(target, command, port=args.current_ssh_port, **options)
+
+    for host in hosts:
+        connect(host, ["sudo", "-n", "true"])
+        subprocess.run(["scp", "-o", "BatchMode=yes", "-P", str(args.current_ssh_port),
+                        "-o", f"HostKeyAlias={host.split('@')[1]}", str(ROOT / "install.sh"),
+                        str(ROOT / "make-profile.py"), host + ":"], check=True)
+
+    install = ["sudo", "-n", "bash", "install.sh"]
+    connect(args.primary, [*install, "panel", panel_domain, sub_domain, dns_a,
+                          args.email, str(args.admin_ip)])
+    connect(args.reserve, [*install, "prepare", dns_b, args.email])
+    connect(args.primary, ["bash", "install.sh", "templates"])
+
+    panel = Panel(panel_domain)
+    auth = panel.call("/auth/status")
+    if auth["isRegisterAllowed"]:
+        password = "Aa1-" + secrets.token_urlsafe(27)
+        print(f"Создаю админку https://{panel_domain}\nЛогин: vpnadmin\nПароль: {password}", flush=True)
+    else:
+        password = getpass.getpass("Пароль существующего администратора vpnadmin: ")
+    path = "/auth/register" if auth["isRegisterAllowed"] else "/auth/login"
+    panel.token = panel.call(path, {"username": "vpnadmin", "password": password})["accessToken"]
+
+    subscription_exists = connect(
+        args.primary, ["sudo", "-n", "test", "-s", "/opt/remnawave/subscription/.env"], check=False
+    ).returncode == 0
+    token = None
+    if not subscription_exists:
+        token = panel.call("/tokens", {"name": "VPN subscription page", "expiresInDays": 365})["token"]
+    connect(args.primary, [*install, "subscription"], secret=token)
+
+    secret = panel.call("/keygen")["secretKey"]
+    node_command = ["sudo", "-n"]
+    if args.provider_firewall:
+        node_command += ["VPN_SETUP_PROVIDER_FIREWALL=1"]
+    for host, domain in zip(hosts, (dns_a, dns_b)):
+        connect(host, [*node_command, "bash", "install.sh", "node", domain, ip_a], secret=secret)
+
+    gateway = connect(args.primary, [
+        "sudo", "-n", "docker", "network", "inspect", "remnawave-network",
+        "--format", "{{(index .IPAM.Config 0).Gateway}}",
+    ], capture=True).stdout.strip()
+
+    templates = {}
+    for mode in ("with-reserve", "without-reserve"):
+        raw = connect(args.primary, ["cat", f"templates/{mode}.json"], capture=True).stdout
+        result = panel.ensure("/subscription-templates",
+                              {"name": mode, "templateType": "XRAY_JSON"}, collection="templates")
+        templates[mode] = result["uuid"]
+        panel.call("/subscription-templates",
+                   {"uuid": result["uuid"], "templateJson": json.loads(raw)}, method="PATCH")
+
+    nodes = []
+    for label, domain, address in (("primary", dns_a, gateway), ("reserve", dns_b, dns_b)):
+        command = ["python3", "make-profile.py", domain]
+        if args.vless_only:
+            command.append("--vless-only")
+        config = json.loads(connect(args.primary, command, capture=True).stdout)
+        profile = panel.ensure("/config-profiles",
+                               {"name": f"vpn-{label}", "config": config}, collection="configProfiles")
+        inbounds = {item["tag"]: item["uuid"] for item in profile["inbounds"]}
+        expected = {item["tag"] for item in config["inbounds"]}
+        if inbounds.keys() != expected:
+            raise SystemExit("An existing profile has different transports. Use the same options on retry.")
+        node = panel.ensure("/nodes", {
+            "name": f"vpn-{label}", "address": address, "port": 2222,
+            "configProfile": {"activeConfigProfileUuid": profile["uuid"],
+                              "activeInbounds": list(inbounds.values())},
+        })
+        nodes.append(node["uuid"])
+        for transport, inbound in inbounds.items():
+            tag = "VPN_HY2" if transport == "HY2" else "VPN_VLESS"
+            host_config = {
+                "inbound": {"configProfileUuid": profile["uuid"], "configProfileInboundUuid": inbound},
+                "remark": f"{transport} {label}", "address": domain, "port": 8443,
+                "sni": domain, "tags": [tag], "isHidden": label == "reserve", "nodes": [node["uuid"]],
+            }
+            if label == "primary":
+                host_config["xrayJsonTemplateUuid"] = templates["with-reserve"]
+            panel.ensure("/hosts", host_config, field="remark")
+
+    squad = panel.ensure("/internal-squads", {"name": "VPN setup", "inbounds": [
+        inbound["uuid"] for profile in panel.call("/config-profiles")["configProfiles"]
+        if profile["name"] in ("vpn-primary", "vpn-reserve") for inbound in profile["inbounds"]
+    ]}, collection="internalSquads")
+    username = "vpn-client"
+    user = panel.call("/users/by-username/" + quote(username), missing=True)
+    if user is None:
+        expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=365)
+        user = panel.call("/users", {"username": username, "expireAt": expires.isoformat(),
+                                     "activeInternalSquads": [squad["uuid"]]})
+    for _ in range(24):
+        connected = {node["uuid"] for node in panel.call("/nodes") if node["isConnected"]}
+        if set(nodes) <= connected:
+            break
+        time.sleep(5)
+    else:
+        raise SystemExit("Both nodes were provisioned, but at least one is still disconnected. Check node logs and retry.")
+    if not args.keep_ssh:
+        for host in hosts:
+            connect(host, [*install, "ssh-keys", str(args.current_ssh_port), str(args.ssh_port)])
+            try:
+                remote(host, [*install, "ssh-confirm"], port=args.ssh_port)
+            except subprocess.CalledProcessError:
+                print(f"{host}: вход на порту {args.ssh_port} не подтверждён. VPS откатит изменение SSH через 3 минуты.",
+                      file=sys.stderr)
+            else:
+                print(f"{host}: вход по ключу на порту {args.ssh_port} проверен.")
+    print(f"Панель: https://{panel_domain}\nЛогин: vpnadmin\nПароль: {password}")
+    print(f"Подписка для Happ: {user['subscriptionUrl']}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError:
+        raise SystemExit("A local or SSH command failed. Check its output and retry.") from None

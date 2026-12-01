@@ -154,7 +154,7 @@ panel)
   grep -Fxq "SUB_PUBLIC_DOMAIN=$sub" "$panel_dir/.env" || die 'Existing panel has a different subscription domain.'
   compose "$panel_dir" up -d --wait --wait-timeout 240
   proxy "$panel" 3000 "allow $admin; deny all;"
-  printf 'Panel: https://%s\nCreate the admin account and an API token, then run the subscription command.\n' "$panel"
+  printf 'Panel: https://%s\nRemnawave panel is running.\n' "$panel"
   ;;
 subscription)
   [[ $# == 1 && -r $panel_dir/.env ]] || die 'Install the panel first.'
@@ -233,15 +233,54 @@ EOF
     ufw insert 1 allow from "$panel_network" to any port "$control_port" proto tcp
     docker network inspect remnawave-network --format 'Primary node address inside panel: {{(index .IPAM.Config 0).Gateway}}'
   fi
-  if ! LC_ALL=C ufw status | grep -q '^Status: active$'; then
-    printf '%s
-' 'UFW inactive. Enforce port 2222 access at the provider firewall before starting the node.' >&2
-    [[ ${VPN_SETUP_PROVIDER_FIREWALL:-} == 1 ]] || die 'Enable UFW or set VPN_SETUP_PROVIDER_FIREWALL=1 after configuring the provider firewall.'
-  fi
   ufw allow "$proxy_port/tcp"
   ufw allow "$proxy_port/udp"
+  if ! LC_ALL=C ufw status | grep -q '^Status: active$' &&
+     [[ ${VPN_SETUP_PROVIDER_FIREWALL:-} != 1 ]]; then
+    ssh_ports=$(sshd -T | awk '$1 == "port" { print $2 }')
+    [[ -n $ssh_ports ]] || die 'Cannot determine SSH ports before enabling UFW.'
+    while read -r port; do ufw allow "$port/tcp"; done <<< "$ssh_ports"
+    ufw --force enable
+  fi
   compose "$node_dir" up -d
   ;;
+ssh-keys)
+  [[ $# == 3 && $2 =~ ^[0-9]{1,5}$ && $3 =~ ^[0-9]{1,5}$ ]] || die 'Invalid SSH ports.'
+  (( 10#$2 > 0 && 10#$2 <= 65535 && 10#$3 > 0 && 10#$3 <= 65535 )) || die 'Invalid SSH ports.'
+  cfg=/etc/ssh/sshd_config.d/00-vpn-setup.conf
+  rollback=/run/vpn-setup-ssh-rollback
+  if [[ -e $cfg ]]; then
+    grep -Fxq "Port $3" "$cfg" || die 'SSH was already configured for a different port.'
+    exit 0
+  fi
+  if [[ $2 != "$3" ]] && ss -H -ltn "sport = :$3" | grep -q .; then
+    die 'New SSH port is in use.'
+  fi
+  ufw allow "$3/tcp"
+  cat >"$rollback" <<'EOF'
+#!/bin/sh
+set -eu
+[ "$#" -gt 0 ] || rm -f /etc/ssh/sshd_config.d/00-vpn-setup.conf
+if systemctl is-active --quiet ssh.socket; then
+  systemctl daemon-reload
+  systemctl restart ssh.socket
+else
+  systemctl reload ssh.service
+fi
+EOF
+  chmod 700 "$rollback"
+  systemd-run --quiet --unit=vpn-setup-ssh-rollback --on-active=3min "$rollback"
+  printf 'Port %s\nPubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n' "$3" >"$cfg"
+  if ! sshd -t || ! "$rollback" apply; then
+    "$rollback"
+    systemctl stop vpn-setup-ssh-rollback.timer
+    die 'SSH configuration was reverted after a validation error.'
+  fi
+  ;;
+ssh-confirm)
+  systemctl stop vpn-setup-ssh-rollback.timer 2>/dev/null || true
+  ;;
+
 *)
   usage
   exit 2
