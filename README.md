@@ -6,9 +6,8 @@
 
 ~~~sh
 sudo apt update
-sudo apt install -y git gh python3 openssh-client
-gh auth login --hostname github.com --git-protocol https --web
-gh repo clone Ryukkw/vpn-setup
+sudo apt install -y git python3 openssh-client
+git clone https://github.com/Ryukkw/vpn-setup.git
 cd vpn-setup
 python3 deploy.py --local-primary
 ~~~
@@ -19,7 +18,7 @@ python3 deploy.py --local-primary
 
 
 ```sh
-gh repo clone Ryukkw/vpn-setup
+git clone https://github.com/Ryukkw/vpn-setup.git
 cd vpn-setup
 python deploy.py
 ```
