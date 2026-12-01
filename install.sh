@@ -44,16 +44,27 @@ backend_revision=6853666801d6d1925b6aec55824106100485777a
 upstream=https://raw.githubusercontent.com/remnawave/backend/$backend_revision
 
 install_packages() {
-  apt-get update
-  apt-get install -y --no-install-recommends ca-certificates curl nginx certbot openssl ufw
-  if ! docker compose version >/dev/null 2>&1; then
-    local compose_package=docker-compose-v2
-    if ! apt-cache show "$compose_package" >/dev/null 2>&1; then
-      compose_package=docker-compose
+  local package status compose_package=docker-compose-v2
+  local missing=()
+  for package in ca-certificates curl nginx certbot openssl ufw; do
+    status=$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)
+    if [[ $status != installed ]]; then missing+=("$package"); fi
+  done
+  if (("${#missing[@]}")) || ! docker compose version >/dev/null 2>&1; then
+    timeout --foreground 180 apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update ||
+      die 'APT index refresh failed or timed out.'
+    if ! docker compose version >/dev/null 2>&1; then
+      if ! apt-cache show "$compose_package" >/dev/null 2>&1; then compose_package=docker-compose; fi
+      missing+=(docker.io "$compose_package")
     fi
-    apt-get install -y --no-install-recommends docker.io "$compose_package"
-    docker compose version || die 'Docker Compose plugin is unavailable.'
+    if (("${#missing[@]}")); then
+      apt-get -o DPkg::Lock::Timeout=30 -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15         install -y --no-install-recommends "${missing[@]}"
+    fi
+  else
+    printf '%s
+' 'Required packages already installed; skipping APT.'
   fi
+  docker compose version || die 'Docker Compose plugin is unavailable.'
   systemctl enable --now docker nginx
   install -d -m 755 "$webroot"
 }
