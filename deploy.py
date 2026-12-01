@@ -5,6 +5,7 @@ import datetime as dt
 import getpass
 import ipaddress
 import json
+import os
 import re
 import secrets
 import socket
@@ -68,6 +69,26 @@ class Panel:
         return self.call(endpoint, data)
 
 
+
+def detect_primary_ipv4():
+    connection = os.environ.get("SSH_CONNECTION", "").split()
+    if len(connection) == 4:
+        try:
+            address = ipaddress.IPv4Address(connection[2])
+            if address.is_global:
+                return str(address)
+        except ValueError:
+            pass
+    try:
+        with urlopen("https://api4.ipify.org/", timeout=8) as response:
+            address = ipaddress.IPv4Address(response.read(64).decode("ascii").strip())
+            if address.is_global:
+                return str(address)
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--primary", help="SSH user and IPv4, e.g. ubuntu@198.51.100.10")
@@ -88,9 +109,15 @@ def main():
     args = parser.parse_args()
     if interactive:
         print("Remnawave: установка на Ubuntu 24.04")
-        primary = input("Публичный IPv4 этого VPS: " if args.local_primary else
-                        "Основной VPS (ubuntu@IPv4): ").strip()
-        args.primary = f"local@{primary}" if args.local_primary else primary
+        if args.local_primary:
+            address = detect_primary_ipv4()
+            if address:
+                print(f"IPv4 основного VPS: {address}")
+            else:
+                address = input("Не удалось определить IPv4. Введи публичный адрес этого VPS: ").strip()
+            args.primary = f"local@{address}"
+        else:
+            args.primary = input("Основной VPS (ubuntu@IPv4): ").strip()
         args.reserve = input("Резервный VPS (ubuntu@IPv4, Enter — пропустить): ").strip()
         mode = input("DNS: 1 — бесплатные автоматические sslip.io, 2 — свои имена, 3 — Duck DNS [1]: ").strip() or "1"
         if mode not in {"1", "2", "3"}:
@@ -101,7 +128,7 @@ def main():
                 labels.append("Домен резервной ноды")
             args.domains = [input(f"{label}: ").strip() for label in labels]
             args.duckdns = mode == "3"
-        args.email = input("Email для Let's Encrypt: ").strip()
+        args.email = input("Email для Let's Encrypt [Enter — пропустить]: ").strip()
         if not args.local_primary:
             try:
                 args.admin_ip = ipaddress.IPv4Address(input("Внешний IPv4 для админки: ").strip())
@@ -127,8 +154,9 @@ def main():
                 print("Укажи свободный порт от 1 до 65535. Порты 80, 443, 2222 и 8443 заняты установщиком.")
             args.keep_ssh = new_port == "0"
             args.ssh_port = new_port or args.current_ssh_port
-    if not all((args.primary, args.email)):
-        parser.error("Укажи основной VPS и email или запусти без параметров.")
+    if not args.primary:
+        parser.error("Укажи основной VPS или запусти интерактивное меню.")
+    email = args.email or ""
     if not args.local_primary and not args.admin_ip:
         parser.error("Укажи --admin-ip при запуске с другого компьютера.")
     hosts = [args.primary] + ([args.reserve] if args.reserve else [])
@@ -192,9 +220,9 @@ def main():
 
     install = ["sudo", "-n", "bash", "install.sh"]
     connect(args.primary, [*install, "panel", panel_domain, sub_domain, dns_a,
-                          args.email, str(args.admin_ip) if args.admin_ip else "any"])
+                          email, str(args.admin_ip) if args.admin_ip else "any"])
     if args.reserve:
-        connect(args.reserve, [*install, "prepare", dns_b, args.email])
+        connect(args.reserve, [*install, "prepare", dns_b, email])
     connect(args.primary, ["bash", "install.sh", "templates"])
 
     panel = Panel(panel_domain, local=args.local_primary)

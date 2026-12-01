@@ -59,6 +59,8 @@ check_names() {
 
 certificates() {
   local email=$1 name
+  local contact=(--register-unsafely-without-email)
+  if [[ -n $email ]]; then contact=(-m "$email"); fi
   shift
   install -d -m 755 "$webroot"
   for name in "$@"; do
@@ -75,7 +77,7 @@ EOF
   systemctl reload nginx
   for name in "$@"; do
     certbot certonly --webroot -w "$webroot" -d "$name" --cert-name "$name" \
-      --non-interactive --agree-tos -m "$email" --keep-until-expiring
+      --non-interactive --agree-tos "${contact[@]}" --keep-until-expiring
   done
   systemctl enable --now certbot.timer
   install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
