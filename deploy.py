@@ -102,14 +102,32 @@ def main():
             args.domains = [input(f"{label}: ").strip() for label in labels]
             args.duckdns = mode == "3"
         args.email = input("Email для Let's Encrypt: ").strip()
-        args.admin_ip = input("Публичный IPv4 твоего компьютера для доступа в админку: ").strip()
-        if args.local_primary:
-            args.provider_firewall = False
+        while True:
+            value = input("Публичный IPv4 твоего компьютера для доступа в админку: ").strip()
+            try:
+                args.admin_ip = ipaddress.IPv4Address(value)
+                if args.admin_ip.is_global:
+                    break
+            except ValueError:
+                pass
+            print("Введи публичный IPv4 компьютера, с которого откроешь панель.")
         args.vless_only = input("Добавить Hysteria2? [Д/н]: ").strip().lower() in {"н", "n"}
-        args.current_ssh_port = input("Текущий порт SSH на обоих VPS [22]: ").strip() or "22"
-        new_port = input("Новый порт SSH [Enter — сохранить порт, 0 — пропустить настройку SSH]: ").strip()
-        args.keep_ssh = new_port == "0"
-        args.ssh_port = new_port or args.current_ssh_port
+        if args.local_primary and not args.reserve:
+            args.keep_ssh = True
+        else:
+            label = "резервном VPS" if args.local_primary else "обоих VPS"
+            args.current_ssh_port = input(f"Текущий порт SSH на {label} [22]: ").strip() or "22"
+            while True:
+                new_port = input("Новый порт SSH [Enter — сохранить порт, 0 — пропустить настройку SSH]: ").strip()
+                if not new_port or (new_port.isascii() and new_port.isdecimal()
+                                    and int(new_port) in range(65536)
+                                    and int(new_port) not in {80, 443, 2222, 8443}):
+                    break
+                print("Укажи свободный порт от 1 до 65535. Порты 80, 443, 2222 и 8443 заняты установщиком.")
+            args.keep_ssh = new_port == "0"
+            args.ssh_port = new_port or args.current_ssh_port
+    if not all((args.primary, args.email, args.admin_ip)):
+        parser.error("Укажи основной VPS, email и административный IPv4 или запусти без параметров.")
     try:
         args.current_ssh_port, args.ssh_port = int(args.current_ssh_port), int(args.ssh_port)
     except ValueError:
