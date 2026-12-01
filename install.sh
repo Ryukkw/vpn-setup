@@ -43,6 +43,27 @@ control_port=2222
 backend_revision=6853666801d6d1925b6aec55824106100485777a
 upstream=https://raw.githubusercontent.com/remnawave/backend/$backend_revision
 
+ensure_panel_memory() {
+  local total available swapfile=/swap-vpn-setup
+  total=$(awk '/^(MemTotal|SwapTotal):/ { total += $2 } END { print total+0 }' /proc/meminfo)
+  if (( total >= 2 * 1024 * 1024 )); then return; fi
+
+  printf '%s\n' 'Low memory detected. Preparing 2 GiB of swap for the panel...'
+  if ! grep -Fq "$swapfile" /proc/swaps; then
+    if [[ ! -e $swapfile ]]; then
+      available=$(df -Pk / | awk 'NR == 2 { print $4 }')
+      (( available >= 3 * 1024 * 1024 )) || die 'Panel requires more memory. Free at least 3 GiB on / for swap or increase VPS RAM.'
+      (umask 077; fallocate -l 2G "$swapfile")
+      chmod 600 "$swapfile"
+      mkswap "$swapfile"
+    fi
+    swapon "$swapfile" || die 'Could not activate swap. Increase VPS RAM and retry.'
+  fi
+  if ! grep -q '^/swap-vpn-setup[[:space:]]' /etc/fstab; then
+    printf '%s\n' '/swap-vpn-setup none swap sw 0 0' >>/etc/fstab
+  fi
+}
+
 install_packages() {
   local package status compose_package=docker-compose-v2
   local missing=()
@@ -199,7 +220,7 @@ panel)
   grep -Fxq "SUB_PUBLIC_DOMAIN=$sub" "$panel_dir/.env" || die 'Existing panel has a different subscription domain.'
   printf '%s
 ' 'Downloading Remnawave, PostgreSQL and Valkey images...'
-  timeout --foreground 300 docker compose --project-directory "$panel_dir" -f "$panel_dir/docker-compose.yml" pull ||
+  timeout --foreground 300 docker compose --project-directory "$panel_dir" -f "$panel_dir/docker-compose.yml" --parallel 1 pull ||
     die 'Docker image download failed or exceeded five minutes. Check the registry output above.'
   printf '%s
 ' 'Starting panel containers and waiting for their health checks...'
