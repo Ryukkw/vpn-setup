@@ -20,7 +20,7 @@ if [[ $1 == templates && $# == 1 ]]; then
   mkdir -p templates
   for path in xray-json/with-reserve.json xray-json/without-reserve.json node/vless-reality-hysteria2.json; do
     target=templates/${path##*/}
-    curl -fsSL --retry 3 "$upstream_configs/$path" -o "$target.download"
+    curl -fsSL --connect-timeout 10 --max-time 25 --retry 2 --retry-max-time 60 "$upstream_configs/$path" -o "$target.download"
     python3 -m json.tool "$target.download" >/dev/null
     mv "$target.download" "$target"
   done
@@ -119,7 +119,8 @@ EOF
     (umask 022; certbot certonly --webroot -w "$webroot" -d "$name" --cert-name "$name" \
       --non-interactive --agree-tos "${contact[@]}" --keep-until-expiring)
   done
-  systemctl enable --now certbot.timer
+  printf '%s\n' 'Certificates ready. Enabling automatic renewal...'
+  timeout --foreground 45 systemctl enable --now certbot.timer || die 'Could not enable certbot.timer. Run systemctl status certbot.timer.'
   install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
   cat >/etc/letsencrypt/renewal-hooks/deploy/50-remnawave <<'EOF'
 #!/bin/sh
@@ -173,14 +174,15 @@ panel)
   ufw allow 80/tcp
   ufw allow 443/tcp
   certificates "$email" "$panel" "$sub" "$node"
+  printf '%s\n' 'Preparing Remnawave panel files...'
   install -d -m 700 "$panel_dir"
   touch "$panel_dir/.vpn-setup"
   if [[ ! -e $panel_dir/docker-compose.yml ]]; then
-    curl -fsSL --retry 3 "$upstream/docker-compose-prod.yml" -o "$panel_dir/docker-compose.yml.new"
+    curl -fsSL --connect-timeout 10 --max-time 25 --retry 2 --retry-max-time 60 "$upstream/docker-compose-prod.yml" -o "$panel_dir/docker-compose.yml.new"
     mv "$panel_dir/docker-compose.yml.new" "$panel_dir/docker-compose.yml"
   fi
   if [[ ! -e $panel_dir/.env ]]; then
-    curl -fsSL --retry 3 "$upstream/.env.sample" -o "$panel_dir/.env.new"
+    curl -fsSL --connect-timeout 10 --max-time 25 --retry 2 --retry-max-time 60 "$upstream/.env.sample" -o "$panel_dir/.env.new"
     password=$(openssl rand -hex 24)
     sed -i \
       -e "s/^APP_SECRET=.*/APP_SECRET=$(openssl rand -hex 32)/" \
@@ -195,7 +197,16 @@ panel)
   fi
   grep -Fxq "PANEL_DOMAIN=$panel" "$panel_dir/.env" || die 'Existing panel has a different domain.'
   grep -Fxq "SUB_PUBLIC_DOMAIN=$sub" "$panel_dir/.env" || die 'Existing panel has a different subscription domain.'
-  compose "$panel_dir" up -d --wait --wait-timeout 240
+  printf '%s
+' 'Downloading Remnawave, PostgreSQL and Valkey images...'
+  timeout --foreground 300 docker compose --project-directory "$panel_dir" -f "$panel_dir/docker-compose.yml" pull ||
+    die 'Docker image download failed or exceeded five minutes. Check the registry output above.'
+  printf '%s
+' 'Starting panel containers and waiting for their health checks...'
+  if ! timeout --foreground 300 docker compose --project-directory "$panel_dir" -f "$panel_dir/docker-compose.yml" up -d --wait --wait-timeout 240; then
+    compose "$panel_dir" ps -a >&2 || true
+    die 'Remnawave containers failed to become healthy.'
+  fi
   cat >/etc/nginx/conf.d/vpn-setup-default-tls.conf <<'EOF'
 server {
     listen 443 ssl default_server;
