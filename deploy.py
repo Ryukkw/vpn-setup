@@ -107,7 +107,12 @@ def main():
                 args.admin_ip = ipaddress.IPv4Address(input("Внешний IPv4 для админки: ").strip())
             except ValueError:
                 parser.error("Введи корректный IPv4 или запусти установщик прямо на VPS.")
-        args.vless_only = input("Добавить Hysteria2? [Д/н]: ").strip().lower() in {"н", "n"}
+        while True:
+            answer = input("Добавить Hysteria2? [Y/n]: ").strip().lower()
+            if answer in {"", "y", "n"}:
+                args.vless_only = answer == "n"
+                break
+            print("Введи y или n, либо нажми Enter.")
         if args.local_primary and not args.reserve:
             args.keep_ssh = True
         else:
