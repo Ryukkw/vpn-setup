@@ -5,6 +5,7 @@ import datetime as dt
 import getpass
 import ipaddress
 import json
+import os
 import re
 import secrets
 import socket
@@ -102,8 +103,18 @@ def main():
             args.domains = [input(f"{label}: ").strip() for label in labels]
             args.duckdns = mode == "3"
         args.email = input("Email для Let's Encrypt: ").strip()
+        from_ssh = os.environ.get("SSH_CONNECTION", "").split()
+        detected_ip = ""
+        if args.local_primary and from_ssh:
+            try:
+                peer = ipaddress.IPv4Address(from_ssh[0])
+                if peer.is_global:
+                    detected_ip = str(peer)
+            except ValueError:
+                pass
         while True:
-            value = input("Публичный IPv4 твоего компьютера для доступа в админку: ").strip()
+            suffix = f" [Enter — {detected_ip} из SSH]" if detected_ip else ""
+            value = input(f"Внешний IPv4 для доступа в админку{suffix}: ").strip() or detected_ip
             try:
                 args.admin_ip = ipaddress.IPv4Address(value)
                 if args.admin_ip.is_global:
