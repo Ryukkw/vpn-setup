@@ -220,7 +220,7 @@ panel)
   grep -Fxq "SUB_PUBLIC_DOMAIN=$sub" "$panel_dir/.env" || die 'Existing panel has a different subscription domain.'
   printf '%s
 ' 'Downloading Remnawave, PostgreSQL and Valkey images...'
-  timeout --foreground 300 docker compose --project-directory "$panel_dir" -f "$panel_dir/docker-compose.yml" --parallel 1 pull ||
+  timeout --foreground 300 docker compose --project-directory "$panel_dir" -f "$panel_dir/docker-compose.yml" --parallel 1 pull --policy missing ||
     die 'Docker image download failed or exceeded five minutes. Check the registry output above.'
   printf '%s
 ' 'Starting panel containers and waiting for their health checks...'

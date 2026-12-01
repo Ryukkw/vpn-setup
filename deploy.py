@@ -300,6 +300,12 @@ def main():
         inbound["uuid"] for profile in panel.call("/config-profiles")["configProfiles"]
         if profile["name"] in ("vpn-primary", "vpn-reserve") for inbound in profile["inbounds"]
     ]}, collection="internalSquads")
+    subscription_settings = panel.call("/subscription-settings")
+    if not subscription_settings["serveJsonAtBaseSubscription"]:
+        panel.call("/subscription-settings", {
+            "uuid": subscription_settings["uuid"], "serveJsonAtBaseSubscription": True,
+        }, method="PATCH")
+
     username = "vpn-client"
     user = panel.call("/users/by-username/" + quote(username), missing=True)
     if user is None:
