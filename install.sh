@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+cd -- "$(dirname -- "$0")"
+die() { printf '%s\n' "$*" >&2; exit 1; }
+domain() { [[ $1 =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z0-9]+$ ]]; }
+ipv4() { python3 -c 'from ipaddress import IPv4Address; import sys; IPv4Address(sys.argv[1])' "$1" 2>/dev/null; }
+usage() {
+  cat <<'EOF'
+sudo bash install.sh panel PANEL_DNS SUB_DNS NODE_DNS EMAIL ADMIN_IPV4
+sudo bash install.sh subscription
+sudo bash install.sh prepare NODE_DNS EMAIL
+sudo bash install.sh node NODE_DNS PANEL_IPV4
+bash install.sh templates
+EOF
+}
+if [[ $# == 0 || $1 == --help ]]; then usage; exit 0; fi
+if [[ $1 == templates && $# == 1 ]]; then
+  upstream_configs=https://raw.githubusercontent.com/MarselNet86/configs-for-vpn/ca9c035fdccb262f0f26092ad8128f57b57cec1b
+  mkdir -p templates
+  for path in xray-json/with-reserve.json xray-json/without-reserve.json node/vless-reality-hysteria2.json; do
+    target=templates/${path##*/}
+    curl -fsSL --retry 3 "$upstream_configs/$path" -o "$target.download"
+    python3 -m json.tool "$target.download" >/dev/null
+    mv "$target.download" "$target"
+  done
+  exit 0
+fi
+(( EUID == 0 )) || die 'Run with sudo.'
+. /etc/os-release
+[[ $ID == ubuntu && $VERSION_ID == 24.04 ]] || die 'Ubuntu 24.04 is required.'
+exec 9>/run/lock/vpn-setup.lock
+flock -n 9 || die 'Another installation is running.'
+
+panel_dir=/opt/remnawave
+node_dir=/opt/remnanode
+webroot=/var/lib/vpn-setup/acme
+proxy_port=8443
+control_port=2222
+backend_revision=6853666801d6d1925b6aec55824106100485777a
+upstream=https://raw.githubusercontent.com/remnawave/backend/$backend_revision
+
+install_packages() {
+  apt-get update
+  apt-get install -y --no-install-recommends ca-certificates curl nginx certbot openssl ufw
+  if ! docker compose version >/dev/null 2>&1; then
+    apt-get install -y --no-install-recommends docker.io docker-compose-v2
+  fi
+  systemctl enable --now docker nginx
+  install -d -m 755 "$webroot"
+}
+
+check_names() {
+  for name in "$@"; do
+    domain "$name" || die "Invalid DNS name: $name"
+    getent ahostsv4 "$name" >/dev/null || die "DNS has no IPv4 address: $name"
+  done
+}
+
+certificates() {
+  local email=$1 name
+  shift
+  install -d -m 755 "$webroot"
+  for name in "$@"; do
+    cat >"/etc/nginx/conf.d/vpn-setup-http-$name.conf" <<EOF
+server {
+    listen 80;
+    server_name $name;
+    location /.well-known/acme-challenge/ { root $webroot; allow all; }
+    location / { return 308 https://\$host\$request_uri; }
+}
+EOF
+  done
+  nginx -t
+  systemctl reload nginx
+  for name in "$@"; do
+    certbot certonly --webroot -w "$webroot" -d "$name" --cert-name "$name" \
+      --non-interactive --agree-tos -m "$email" --keep-until-expiring
+  done
+  systemctl enable --now certbot.timer
+  install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
+  cat >/etc/letsencrypt/renewal-hooks/deploy/50-remnawave <<'EOF'
+#!/bin/sh
+set -eu
+systemctl reload nginx
+if [ -f /opt/remnanode/cert-domain ] && [ -f /opt/remnanode/docker-compose.yml ] &&
+   [ "$RENEWED_LINEAGE" = "/etc/letsencrypt/live/$(cat /opt/remnanode/cert-domain)" ]; then
+  docker compose -f /opt/remnanode/docker-compose.yml restart
+fi
+EOF
+  chmod 755 /etc/letsencrypt/renewal-hooks/deploy/50-remnawave
+}
+
+proxy() {
+  local name=$1 port=$2 access=$3
+  cat >"/etc/nginx/conf.d/vpn-setup-https-$name.conf" <<EOF
+server {
+    listen 443 ssl;
+    server_name $name;
+    ssl_certificate /etc/letsencrypt/live/$name/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$name/privkey.pem;
+    $access
+    location / {
+        proxy_pass http://127.0.0.1:$port;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+EOF
+  nginx -t
+  systemctl reload nginx
+}
+
+compose() { docker compose --project-directory "$1" -f "$1/docker-compose.yml" "${@:2}"; }
+
+case $1 in
+panel)
+  [[ $# == 6 ]] || { usage; exit 2; }
+  panel=$2 sub=$3 node=$4 email=$5 admin=$6
+  [[ $panel != "$sub" && $panel != "$node" && $sub != "$node" ]] || die 'Use distinct DNS names.'
+  check_names "$panel" "$sub" "$node"
+  ipv4 "$admin" || die 'ADMIN_IPV4 must be a public IPv4 address.'
+  [[ ! -e $panel_dir/.env || -e $panel_dir/.vpn-setup ]] || die 'Existing unmanaged Remnawave panel detected.'
+  install_packages
+  ufw allow 80/tcp
+  ufw allow 443/tcp
+  certificates "$email" "$panel" "$sub" "$node"
+  install -d -m 700 "$panel_dir"
+  touch "$panel_dir/.vpn-setup"
+  if [[ ! -e $panel_dir/docker-compose.yml ]]; then
+    curl -fsSL --retry 3 "$upstream/docker-compose-prod.yml" -o "$panel_dir/docker-compose.yml.new"
+    mv "$panel_dir/docker-compose.yml.new" "$panel_dir/docker-compose.yml"
+  fi
+  if [[ ! -e $panel_dir/.env ]]; then
+    curl -fsSL --retry 3 "$upstream/.env.sample" -o "$panel_dir/.env.new"
+    password=$(openssl rand -hex 24)
+    sed -i \
+      -e "s/^APP_SECRET=.*/APP_SECRET=$(openssl rand -hex 32)/" \
+      -e "s/^METRICS_PASS=.*/METRICS_PASS=$(openssl rand -hex 32)/" \
+      -e "s/^WEBHOOK_SECRET_HEADER=.*/WEBHOOK_SECRET_HEADER=$(openssl rand -hex 32)/" \
+      -e "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=$password/" \
+      -e "s|^DATABASE_URL=.*|DATABASE_URL=postgresql://postgres:$password@remnawave-db:5432/postgres|" \
+      -e "s/^PANEL_DOMAIN=.*/PANEL_DOMAIN=$panel/" \
+      -e "s/^FRONT_END_DOMAIN=.*/FRONT_END_DOMAIN=$panel/" \
+      -e "s/^SUB_PUBLIC_DOMAIN=.*/SUB_PUBLIC_DOMAIN=$sub/" "$panel_dir/.env.new"
+    mv "$panel_dir/.env.new" "$panel_dir/.env"
+  fi
+  grep -Fxq "PANEL_DOMAIN=$panel" "$panel_dir/.env" || die 'Existing panel has a different domain.'
+  grep -Fxq "SUB_PUBLIC_DOMAIN=$sub" "$panel_dir/.env" || die 'Existing panel has a different subscription domain.'
+  compose "$panel_dir" up -d --wait --wait-timeout 240
+  proxy "$panel" 3000 "allow $admin; deny all;"
+  printf 'Panel: https://%s\nCreate the admin account and an API token, then run the subscription command.\n' "$panel"
+  ;;
+subscription)
+  [[ $# == 1 && -r $panel_dir/.env ]] || die 'Install the panel first.'
+  sub=$(sed -n 's/^SUB_PUBLIC_DOMAIN=//p' "$panel_dir/.env")
+  domain "$sub" || die 'Invalid subscription domain in panel .env.'
+  dir=$panel_dir/subscription
+  install -d -m 700 "$dir"
+  if [[ ! -e $dir/.env ]]; then
+    read -rsp 'Remnawave API token: ' token
+    printf '\n'
+    [[ $token =~ ^[A-Za-z0-9._~+/=-]+$ ]] || die 'Invalid token format.'
+    printf 'APP_PORT=3010\nREMNAWAVE_PANEL_URL=http://remnawave:3000\nREMNAWAVE_API_TOKEN=%s\n' "$token" >"$dir/.env"
+  fi
+  cat >"$dir/docker-compose.yml" <<'EOF'
+services:
+  subscription:
+    image: remnawave/subscription-page:latest
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:3010:3010"
+    networks:
+      - remnawave-network
+networks:
+  remnawave-network:
+    external: true
+EOF
+  compose "$dir" up -d
+  proxy "$sub" 3010 ''
+  printf 'Subscription page: https://%s\n' "$sub"
+  ;;
+prepare)
+  [[ $# == 3 ]] || { usage; exit 2; }
+  check_names "$2"
+  install_packages
+  ufw allow 80/tcp
+  certificates "$3" "$2"
+  ;;
+node)
+  [[ $# == 3 ]] || { usage; exit 2; }
+  node=$2 panel_ip=$3
+  domain "$node" && ipv4 "$panel_ip" || die 'Invalid node DNS name or panel IPv4.'
+  [[ -s /etc/letsencrypt/live/$node/fullchain.pem ]] || die 'Run panel or prepare on this VPS first.'
+  install -d -m 700 "$node_dir"
+  if [[ -e $node_dir/docker-compose.yml && ! -e $node_dir/cert-domain ]]; then
+    die 'Existing unmanaged Remnawave Node detected.'
+  fi
+  if [[ -e $node_dir/cert-domain ]]; then
+    [[ $(cat "$node_dir/cert-domain") == "$node" ]] || die 'Existing node has a different domain.'
+    [[ $(cat "$node_dir/panel-ip") == "$panel_ip" ]] || die 'Existing node has a different panel IP.'
+  else
+    printf '%s\n' "$node" >"$node_dir/cert-domain"
+    printf '%s\n' "$panel_ip" >"$node_dir/panel-ip"
+  fi
+  if [[ ! -e $node_dir/.env ]]; then
+    read -rsp 'SECRET_KEY from the node creation form: ' secret
+    printf '\n'
+    [[ $secret =~ ^[A-Za-z0-9._~+/=-]+$ ]] || die 'Invalid node secret format.'
+    printf 'NODE_PORT=%s\nSECRET_KEY=%s\n' "$control_port" "$secret" >"$node_dir/.env"
+  fi
+  cat >"$node_dir/docker-compose.yml" <<'EOF'
+services:
+  remnanode:
+    image: remnawave/node:latest
+    container_name: remnanode
+    restart: unless-stopped
+    network_mode: host
+    env_file: .env
+    volumes:
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+EOF
+  ufw insert 1 deny "$control_port/tcp"
+  ufw insert 1 allow from "$panel_ip" to any port "$control_port" proto tcp
+  if [[ -f $panel_dir/.vpn-setup ]]; then
+    panel_network=$(docker network inspect remnawave-network --format '{{(index .IPAM.Config 0).Subnet}}')
+    ufw insert 1 allow from "$panel_network" to any port "$control_port" proto tcp
+    docker network inspect remnawave-network --format 'Primary node address inside panel: {{(index .IPAM.Config 0).Gateway}}'
+  fi
+  if ! LC_ALL=C ufw status | grep -q '^Status: active$'; then
+    printf '%s
+' 'UFW inactive. Enforce port 2222 access at the provider firewall before starting the node.' >&2
+    [[ ${VPN_SETUP_PROVIDER_FIREWALL:-} == 1 ]] || die 'Enable UFW or set VPN_SETUP_PROVIDER_FIREWALL=1 after configuring the provider firewall.'
+  fi
+  ufw allow "$proxy_port/tcp"
+  ufw allow "$proxy_port/udp"
+  compose "$node_dir" up -d
+  ;;
+*)
+  usage
+  exit 2
+  ;;
+esac
